@@ -1,0 +1,10 @@
+# Copy to springro.conf. Values are literal, without shell expansion or quotes.
+# Blank selects one local SpringRO_Linux_Launcher*.AppImage.
+APPIMAGE=
+APPIMAGE_MODE=auto
+WAYLAND_WORKAROUND=enabled
+# Optional absolute path to a trusted system libwayland-client.so.0.
+WAYLAND_LIBRARY=
+# A local Steam compatibility tool name or an absolute Proton directory.
+PROTON_VERSION=
+LOGGING=enabled

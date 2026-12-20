@@ -1,0 +1,5 @@
+#!/bin/sh
+# Restore the saved application environment in Python, after loader startup.
+set -eu
+unset LD_PRELOAD LD_LIBRARY_PATH PYTHONHOME PYTHONPATH
+exec "${SPRINGRO_PYTHON:?Start the game through springro-launch}" -I "${0%/*}/springro-launch" --wine "$@"

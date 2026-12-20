@@ -1,0 +1,264 @@
+#!/usr/bin/env -S python3 -I
+import ctypes
+import datetime
+import json
+import os
+from pathlib import Path
+import shutil
+import subprocess
+import sys
+import threading
+import tempfile
+
+ROOT = Path(__file__).resolve().parent
+HOME_DATA = Path.home() / ".local/share"
+xdg = Path(os.environ.get("XDG_DATA_HOME", ""))
+DATA = (xdg if xdg.is_absolute() else HOME_DATA).resolve()
+GAME = DATA / "com.springro.launcher"
+TOOLS = [DATA / "Steam/compatibilitytools.d", HOME_DATA / "Steam/compatibilitytools.d",
+         Path.home() / ".steam/root/compatibilitytools.d"]
+WINE = ROOT / "springro-wine"
+MODE = sys.argv[1:2]
+DIAG = MODE == ["--diagnose"]
+CHILD = MODE == ["--wine"]
+CONFIG = {}
+original_mask = None
+KEYS = """LD_PRELOAD LD_LIBRARY_PATH APPIMAGE APPDIR GTK_DATA_PREFIX GTK_THEME
+GDK_BACKEND GSETTINGS_SCHEMA_DIR GI_TYPELIB_PATH GTK_EXE_PREFIX GTK_PATH
+GTK_IM_MODULE_FILE GDK_PIXBUF_MODULE_FILE GIO_EXTRA_MODULES GST_REGISTRY_REUSE_PLUGIN_SCANNER
+GST_PLUGIN_SYSTEM_PATH_1_0 GST_PLUGIN_PATH_1_0 GST_PLUGIN_SCANNER_1_0 GST_PTP_HELPER_1_0
+XDG_DATA_DIRS XDG_DATA_HOME WINE PYTHONHOME PYTHONPATH PATH OWD ARGV0""".split()
+
+
+def config():
+    rules = {"WAYLAND_LIBRARY": None, "APPIMAGE": None, "PROTON_VERSION": None,
+             "APPIMAGE_MODE": ("auto", "extract", "fuse"),
+             "LOGGING": ("enabled", "disabled"),
+             "WAYLAND_WORKAROUND": ("enabled", "disabled")}
+    file = ROOT / "springro.conf"
+    if not file.exists():
+        file = ROOT / "springro.conf.example"
+    CONFIG.clear()
+    for line in file.read_text(encoding="utf-8").splitlines():
+        if not line.strip() or line.lstrip().startswith("#"):
+            continue
+        key, sep, value = map(str.strip, line.partition("="))
+        if not sep or key not in rules or key in CONFIG or (rules[key] and value not in rules[key]):
+            raise ValueError("Invalid or duplicate setting in springro.conf")
+        CONFIG[key] = value
+    if CONFIG.keys() != rules.keys():
+        raise ValueError("Missing settings: " + ", ".join(rules.keys() - CONFIG.keys()))
+
+
+def log(message):
+    if DIAG:
+        print(message)
+    elif CONFIG.get("LOGGING") == "enabled":
+        path = ROOT / "logs" / ("proton.log" if CHILD else "startup.log")
+        try:
+            path.parent.mkdir(mode=0o700, exist_ok=True)
+            if path.parent.is_symlink() or path.is_symlink():
+                raise OSError("Refusing linked log")
+            if path.exists() and path.stat().st_size >= 256 * 1024:
+                path.replace(path.with_suffix(".log.1"))
+            flags = os.O_WRONLY | os.O_APPEND | os.O_CREAT | os.O_NOFOLLOW
+            with os.fdopen(os.open(path, flags, 0o600), "a") as stream:
+                print(datetime.datetime.now().isoformat(timespec="seconds"), message, file=stream)
+        except OSError:
+            print("Cannot write SpringRO log", file=sys.stderr)
+
+
+def executable(path):
+    return path.is_file() and os.access(path, os.X_OK)
+
+
+def image():
+    name = CONFIG["APPIMAGE"]
+    if name:
+        if Path(name).name != name or not name.lower().endswith(".appimage"):
+            raise ValueError("APPIMAGE must be a local AppImage filename.")
+        matches = [ROOT / name]
+    else:
+        matches = [p for p in ROOT.glob("SpringRO_Linux_Launcher*.AppImage") if p.is_file()]
+    if len(matches) != 1:
+        raise ValueError("Expected one SpringRO AppImage. Set APPIMAGE in springro.conf.")
+    path = matches[0]
+    if path.is_symlink() or not executable(path):
+        raise ValueError("Expected an executable, regular AppImage: " + str(path))
+    log("AppImage: " + path.name)
+    return path
+
+
+def valid_runtime(path):
+    return executable(path / "proton") and executable(path / "files/bin/wine")
+
+
+def runtime():
+    name = CONFIG["PROTON_VERSION"]
+    if name:
+        if not Path(name).is_absolute() and (Path(name).name != name or name == ".."):
+            raise ValueError("Use a Proton directory name or absolute path")
+        for base in TOOLS:
+            if valid_runtime(base / name):
+                return (base / name).resolve()
+
+    choices = sorted({p.resolve() for base in TOOLS for pattern in ("UMU-Proton*", "GE-Proton*")
+                      for p in base.glob(pattern) if valid_runtime(p)})
+    if not name and len(choices) == 1:
+        return choices[0]
+    message = "Set PROTON_VERSION in springro.conf to a valid Proton directory."
+    if choices:
+        message += " Candidates: " + ", ".join(map(str, choices))
+    if name and choices and not DIAG and shutil.which("kdialog"):
+        prompt = f"Configured Proton unavailable. Use {choices[0]} for this session? This may migrate the prefix."
+        if subprocess.call(["kdialog", "--yesno", prompt]) == 0:
+            return choices[0]
+    raise ValueError(message)
+
+
+def wayland():
+    # Resolve the host SONAME before the AppImage changes library search paths.
+    requested = CONFIG["WAYLAND_LIBRARY"]
+    if requested and not Path(requested).is_absolute():
+        raise ValueError("WAYLAND_LIBRARY must be absolute")
+    lib = ctypes.CDLL(requested or "libwayland-client.so.0")
+    if not hasattr(lib, "wl_fixes_interface"):
+        raise ValueError("System Wayland client lacks wl_fixes_interface")
+    if requested:
+        path = Path(requested).resolve()
+    else:
+        maps = Path("/proc/self/maps").read_text().splitlines()
+        paths = {line.split(None, 5)[5] for line in maps if "/libwayland-client.so.0" in line}
+        if len(paths) != 1:
+            raise ValueError("Set WAYLAND_LIBRARY to the system Wayland client path")
+        path = Path(paths.pop())
+    if not path.is_file() or any(c.isspace() or c == ":" for c in str(path)):
+        raise ValueError("Wayland library path must exist and contain no whitespace or colon")
+    return str(path)
+
+
+def fuse_ready():
+    return bool(os.access("/dev/fuse", os.R_OK | os.W_OK) and
+                (shutil.which("fusermount") or shutil.which("fusermount3")))
+
+
+def run(cmd, env, cwd, retry=False):
+    # Only recognize mount failures. Never persist arguments or raw process output.
+    failed = threading.Event()
+    def monitor(pipe):
+        with pipe:
+            read_errors(pipe)
+
+    def read_errors(pipe):
+        while line := pipe.readline(8192):
+            if b"Cannot mount AppImage" in line or b"No suitable fusermount" in line:
+                failed.set()
+            if sys.stderr.isatty():
+                sys.stderr.buffer.write(line)
+                sys.stderr.buffer.flush()
+
+    proc = subprocess.Popen(cmd, env=env, cwd=cwd, umask=original_mask,
+                            stderr=subprocess.PIPE if retry else None)
+    if retry:
+        watcher = threading.Thread(target=monitor, args=(proc.stderr,), daemon=True)
+        watcher.start()
+    code = proc.wait()
+    log(f"Process exit code: {code}")
+    if retry:
+        watcher.join(timeout=1)
+        if code and failed.is_set():
+            log("FUSE mount failed. Retrying with extraction.")
+            return run(cmd + ["--appimage-extract-and-run"], env, cwd)
+    return code
+
+
+def wine():
+    env = os.environ.copy()
+    saved = json.loads(env.pop("SPRINGRO_ORIGINAL"))
+    for key in KEYS:
+        if key in saved:
+            env[key] = saved[key]
+        else:
+            env.pop(key, None)
+    proton = env.pop("SPRINGRO_RUNTIME")
+    umu = env.pop("SPRINGRO_UMU")
+    env.pop("SPRINGRO_PYTHON", None)
+    if not valid_runtime(Path(proton)) or not executable(Path(umu)):
+        raise ValueError("Runtime unavailable. Restart springro-launch.")
+    env.update(PROTONPATH=proton, WINEPREFIX=str(GAME / "wineprefix"), GAMEID="umu-default")
+    args = sys.argv[2:]
+    if args and len(args[0]) < 4096 and args[0].lower().endswith(".exe") and Path(args[0]).is_file():
+        args[0] = str(Path(args[0]).resolve())
+    log("Starting UMU with " + proton)
+    return run([umu, *args], env, Path.cwd())
+
+
+def launch():
+    app = image()
+    umu = shutil.which("umu-run")
+    if not umu:
+        raise ValueError("Install umu-run on PATH")
+    umu = str(Path(umu).absolute())
+    proton = runtime()
+    log(f"UMU: {umu}, Proton: {proton}")
+    if not executable(WINE):
+        raise ValueError("Missing executable springro-wine")
+    env = os.environ.copy()
+    env["SPRINGRO_ORIGINAL"] = json.dumps({k: env[k] for k in KEYS if k in env})
+    env.update(SPRINGRO_PYTHON=sys.executable, SPRINGRO_UMU=umu,
+               SPRINGRO_RUNTIME=str(proton), WINE=str(WINE), XDG_DATA_HOME=str(DATA))
+    if not DATA.is_dir():
+        if DIAG:
+            raise ValueError("Create the XDG data directory first: " + str(DATA))
+        DATA.mkdir(parents=True, exist_ok=True)
+    log(f"Data: {DATA}, free: {shutil.disk_usage(DATA).free / 2**30:.1f} GiB")
+    if CONFIG["WAYLAND_WORKAROUND"] == "enabled":
+        env["LD_PRELOAD"] = wayland()
+        log("Wayland override enabled, wl_fixes_interface available")
+    else:
+        log("Wayland override disabled")
+    mode = CONFIG["APPIMAGE_MODE"]
+    extract = mode == "extract" or (mode == "auto" and not fuse_ready())
+    log("AppImage mode: " + ("extract" if extract else "fuse"))
+    if DIAG:
+        for item in ("wineprefix", "game/SpringRO.exe", "game/Setup.exe"):
+            print(item, "present" if (GAME / item).exists() else "missing (expected before first use)")
+        return 0
+    return run([app] + (["--appimage-extract-and-run"] if extract else []),
+               env, ROOT, retry=mode == "auto" and not extract)
+
+
+def desktop():
+    path = str(ROOT / "springro-launch")
+    if any(c in path for c in '\n\r"\\$\x60'):
+        raise ValueError("Unsupported special character in desktop entry path")
+    target = ROOT / "SpringRO.desktop"
+    contents = ('[Desktop Entry]\nType=Application\nName=SpringRO\nIcon=applications-games\n'
+                'Exec="' + path.replace("%", "%%") + '"\nTerminal=false\nCategories=Game;\n')
+    with tempfile.NamedTemporaryFile("w", dir=ROOT, delete=False) as tmp:
+        tmp.write(contents)
+    Path(tmp.name).chmod(0o755)
+    os.replace(tmp.name, target)
+
+
+if __name__ == "__main__":
+    original_mask = os.umask(0o077)
+    try:
+        if MODE == ["--install"]:
+            desktop()
+            sys.exit(0)
+        if MODE and not (CHILD or DIAG):
+            sys.exit("Usage: ./springro-launch [--diagnose | --install]")
+        if CHILD and "SPRINGRO_ORIGINAL" not in os.environ:
+            sys.exit("Start the game through springro-launch")
+        config()
+        status = wine() if CHILD else launch()
+        if status:
+            raise RuntimeError(f"{'UMU' if CHILD else 'SpringRO'} exited with status {status}.")
+    except (OSError, ValueError, RuntimeError) as exc:
+        message = "Unable to run UMU" if CHILD else str(exc)
+        log("Startup failure (details omitted for privacy)")
+        print(message, file=sys.stderr)
+        if not DIAG and shutil.which("kdialog"):
+            subprocess.run(["kdialog", "--error", message])
+        sys.exit(1)

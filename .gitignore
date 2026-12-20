@@ -1,0 +1,11 @@
+# Only reviewed source and documentation belong in this repository.
+/*
+!/.gitignore
+!/LICENSE
+!/README.md
+!/springro-launch
+!/springro-wine
+!/springro.conf.example
+!/tests/
+/tests/*
+!/tests/test_launcher.py
